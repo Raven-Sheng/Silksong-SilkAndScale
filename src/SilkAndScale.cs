@@ -15,7 +15,7 @@ using UnityEngine.UI;
 namespace RavenSheng.Silksong
 {
     // Preserve the Fish Journal ID so BepInEx recognizes upgrades.
-    [BepInPlugin("local.silksong.fishjournal", "Silk & Scale", "1.1.1")]
+    [BepInPlugin("local.silksong.fishjournal", "Silk & Scale", "1.2.3")]
     public sealed class SilkAndScale : BaseUnityPlugin
     {
         static SilkAndScale instance;
@@ -35,6 +35,60 @@ namespace RavenSheng.Silksong
                 prefix: new HarmonyMethod(typeof(SilkAndScale), "Title"));
             hooks.Patch(AccessTools.Method(typeof(SetPlayerDataInt), "OnEnter"),
                 prefix: new HarmonyMethod(typeof(SilkAndScale), "KeepNativeIndex"));
+            hooks.Patch(AccessTools.Method(typeof(CollectableItemManager), "InternalAddItem"),
+                prefix: new HarmonyMethod(typeof(SilkAndScale), "BeforePickup"),
+                postfix: new HarmonyMethod(typeof(SilkAndScale), "AfterPickup"));
+            hooks.Patch(AccessTools.Method(typeof(SetCurrentInventoryPane), "OnEnter"),
+                prefix: new HarmonyMethod(typeof(SilkAndScale), "PreferNewCatch"));
+        }
+
+        CollectableItemReelbug pendingCatch;
+        PlayerData catchOwner;
+        int catchSlot;
+
+        // Remember a transition from unknown to collected, not an attempted pickup.
+        static void BeforePickup(CollectableItem item, int amount, out bool __state)
+        {
+            var fish = item as CollectableItemReelbug;
+            __state = fish && amount > 0 && !fish.IsListedInCollection();
+        }
+
+        static void AfterPickup(CollectableItem item, bool __state)
+        {
+            if (!__state || !instance || !instance.isActiveAndEnabled) return;
+            var fish = item as CollectableItemReelbug;
+            var gm = GameManager.SilentInstance;
+            if (!fish || !gm || fish.CollectedAmount <= 0) return;
+            if (!GlobalSettings.Reelbugs.GetAllReelbugs().Any(b =>
+                b && b.ShowInCollection && b.GetCollectibleReelbug() == fish)) return;
+            instance.pendingCatch = fish;
+            instance.catchOwner = PlayerData.instance;
+            instance.catchSlot = gm.profileID;
+        }
+
+        CollectableItemReelbug PendingCatch()
+        {
+            if (!pendingCatch) return null;
+            var gm = GameManager.SilentInstance;
+            if (gm && gm.profileID == catchSlot && ReferenceEquals(catchOwner, PlayerData.instance)
+                && pendingCatch.IsListedInCollection()) return pendingCatch;
+            ClearCatch();
+            return null;
+        }
+
+        void ClearCatch()
+        {
+            pendingCatch = null;
+            catchOwner = null;
+        }
+
+        // Only the normal inventory open uses a negative index. Explicit map,
+        // tools and journal shortcuts keep their native targets.
+        static void PreferNewCatch(SetCurrentInventoryPane __instance)
+        {
+            if (!instance || !instance.isActiveAndEnabled || !instance.pane ||
+                __instance.PaneIndex.Value >= 0 || !instance.PendingCatch()) return;
+            InventoryPaneList.SetNextOpen(instance.pane.name);
         }
 
         static bool Title(InventoryPane __instance, ref string __result)
@@ -126,7 +180,9 @@ namespace RavenSheng.Silksong
                 if (view != null) view.Dispose();
                 var label = UIManager.instance.pauseMenuScreen.GetComponentInChildren<Text>(true);
                 view = new JournalView();
-                view.Build(label.canvas.rootCanvas, label.font, direct);
+                var focus = PendingCatch();
+                view.Build(label.canvas.rootCanvas, label.font, direct, Config, focus);
+                if (focus && view.Selected == focus) ClearCatch();
                 firstFrame = Time.frameCount;
             }
             catch (Exception ex) { Logger.LogError(ex); Close(false); }
@@ -179,7 +235,7 @@ namespace RavenSheng.Silksong
                 if (fsm.ActiveStateName != "Opened") return;
                 if (inPane)
                 {
-                    if (quick || Input.GetMouseButtonDown(1) || (view != null && view.Tick(act)))
+                    if (quick || Input.GetMouseButtonDown(1) || (view != null && view.Tick(act, fsm)))
                         fsm.SendEvent("BACK");
                 }
                 else if (quick)
@@ -260,6 +316,57 @@ namespace RavenSheng.Silksong
         }
     }
 
+    // Inspect the same spawn tables as ReelbugSource without rolling a catch
+    // or changing the persistent catch flag.
+    internal static class FishingWater
+    {
+        static readonly System.Reflection.FieldInfo normal = AccessTools.Field(typeof(ReelbugSource), "reelbugGroup");
+        static readonly System.Reflection.FieldInfo special = AccessTools.Field(typeof(ReelbugSource), "reelbugGroupPersistent");
+        static readonly System.Reflection.FieldInfo chance = AccessTools.Field(typeof(ReelbugSource), "reelbugGroupPersistentChance");
+        static readonly System.Reflection.FieldInfo used = AccessTools.Field(typeof(ReelbugSource), "caughtReelbugPersistent");
+        static readonly System.Reflection.FieldInfo entries = AccessTools.Field(typeof(ReelbugGroup), "reelbugGroup");
+
+        public static HashSet<CollectableItemReelbug> Read()
+        {
+            var local = new HashSet<CollectableItemReelbug>();
+            if (normal == null || special == null || chance == null || used == null || entries == null)
+                return local;
+            var gm = GameManager.instance;
+            foreach (var source in UnityEngine.Object.FindObjectsByType<ReelbugSource>(FindObjectsSortMode.None))
+            {
+                if (!source.isActiveAndEnabled || source.gameObject.scene.name != gm.sceneName || !source.CanCatchReelbug) continue;
+                var extra = special.GetValue(source) as ReelbugGroup;
+                float roll = extra && !(bool)used.GetValue(source) ? (float)chance.GetValue(source) : 0;
+                // Native integer roll is inclusive from 1 to 99.
+                if (roll >= 1) Add(local, extra);
+                if (roll >= 99) continue;
+                var group = normal.GetValue(source) as ReelbugGroup;
+                if (!group && gm.gameMap)
+                {
+                    var zone = gm.gameMap.GetCurrentMapZone();
+                    if ((int)zone >= 0) group = GlobalSettings.Reelbugs.GetGroupForMapZone(zone);
+                }
+                Add(local, group);
+            }
+            return local;
+        }
+
+        static void Add(HashSet<CollectableItemReelbug> result, ReelbugGroup group)
+        {
+            if (!group) return;
+            var rows = entries.GetValue(group) as Probability.ProbabilityBase<Reelbug>[];
+            if (rows == null) return;
+            foreach (var row in rows)
+            {
+                if (row == null || !row.Item || row.Probability <= 0 || !row.Item.ShowInCollection) continue;
+                int lure = (int)row.Item.GetRequiredLureType();
+                if (lure >= 0 && lure != PlayerData.instance.LinecasterToolState) continue;
+                var item = row.Item.GetCollectibleReelbug();
+                if (item) result.Add(item);
+            }
+        }
+    }
+
     internal sealed class JournalView
     {
         const int Columns = 10;
@@ -282,9 +389,124 @@ namespace RavenSheng.Silksong
         Image portrait, marker;
         int filter, index, held;
         float repeatAt;
-        Vector3 lastMouse;
+        public CollectableItemReelbug Selected { get { return visible.Count == 0 ? null : visible[index]; } }
         public bool Alive { get { return root && root.gameObject.activeInHierarchy; } }
-        public void Dispose() { if (root) UnityEngine.Object.Destroy(root.gameObject); }
+        sealed class Region
+        {
+            public string Id, Name;
+            public readonly List<CollectableItemReelbug> Fish = new List<CollectableItemReelbug>();
+            public string Progress { get { return Fish.Count(f=>f.IsListedInCollection())+"/"+Fish.Count; } }
+            public string Caption
+            {
+                get { return Name+"  "+Progress; }
+            }
+        }
+
+        readonly List<Region> regions = new List<Region>();
+        readonly HashSet<CollectableItemReelbug> nearby = new HashSet<CollectableItemReelbug>();
+        BepInEx.Configuration.ConfigEntry<string> bookmark;
+        string savedItem;
+        int area, targetArea, regionCursor;
+        Text areaLabel, localLabel;
+        Text[] choices;
+        RectTransform picker;
+        Outline[] rims;
+        float selectedAt;
+        bool choosing;
+
+        // Short labels describe the collection clues, not map-zone IDs.
+        static string RegionName(CollectableItemReelbug fish, int number)
+        {
+            var clue = fish.HintDescription;
+            string text = clue.IsEmpty ? "" : clue.ToString();
+            string[] keywords = { "大海","风暴","盐层","最深处","远离","熔岩湖","钢铁","灰烬","古老巨兽","荒沼","灰色平原","枝蔓","蜘蛛","圣堡","熔炼","堡垒","冰霜","牢笼","蛆虫","污浊","苍白","翠绿" };
+            string[] names = { "外海","风暴群岛","盐层洞窟","深海","苔藓水域","熔岩湖","采矿设施","灰烬原野","巨兽骸骨","荒沼","高地密林","藤蔓林","蜘蛛神殿","圣堡急流","地下熔池","堡垒牢房","冰霜山峰","牢笼旁","污泥水域","停滞水道","苍白浅水","翠绿洞窟" };
+            int i = Array.FindIndex(keywords,k=>text.Contains(k));
+            if (i >= 0) return names[i];
+            return String.IsNullOrEmpty(text) || text.Length > 14 ? "区域 "+number.ToString("00") : text.TrimEnd('。');
+        }
+
+        void CollectRegions(BepInEx.Configuration.ConfigFile config)
+        {
+            var field = AccessTools.Field(typeof(CollectableItemReelbug),"region");
+            regions.Add(new Region { Id="all", Name="全部地区" });
+            regions.Add(new Region { Id="local", Name="当前水域" });
+            try { nearby.UnionWith(FishingWater.Read()); }
+            catch (Exception e) { Debug.LogWarning("Silk & Scale: "+e.Message); }
+            regions[0].Fish.AddRange(all);
+            regions[1].Fish.AddRange(all.Where(f=>nearby.Contains(f)).OrderBy(f=>f.IsListedInCollection()));
+            foreach (var fish in all)
+            {
+                var region = field == null ? null : field.GetValue(fish) as ReelbugRegion;
+                string id = region ? region.name : "other";
+                var group = regions.Find(r=>r.Id==id);
+                if (group == null)
+                {
+                    group = new Region { Id=id, Name=region ? RegionName(fish,regions.Count-1) : "其他" };
+                    regions.Add(group);
+                }
+                group.Fish.Add(fish);
+            }
+            bookmark = config.Bind("Journal","Slot"+GameManager.instance.profileID,"","Region, filter and selected Reelbug");
+            var parts = bookmark.Value.Split('|');
+            int n;
+            if (parts.Length == 3 && int.TryParse(parts[1],out n) && n>=0 && n<=2)
+            {
+                area = Math.Max(0,regions.FindIndex(r=>r.Id==parts[0]));
+                if (area==1 && regions[1].Fish.Count==0) area=0;
+                filter=n;
+                savedItem=parts[2];
+            }
+            targetArea=area;
+        }
+
+        void FocusCatch(CollectableItemReelbug fish)
+        {
+            if (!fish || !all.Contains(fish)) return;
+            if (!regions[area].Fish.Contains(fish)) targetArea = area = 0;
+            if (filter == 2) filter = 0;
+            savedItem = fish.name;
+        }
+
+        void PickArea(int n)
+        {
+            targetArea=(n+regions.Count)%regions.Count;
+            choosing=false;
+            picker.gameObject.SetActive(false);
+            page.gameObject.SetActive(true);
+            held=0;
+        }
+
+        void HighlightArea(int n)
+        {
+            regionCursor=(n+regions.Count)%regions.Count;
+            for(int i=0;i<choices.Length;i++)
+            {
+                choices[i].color=i==regionCursor ? accent : i==area ? Color.white : muted;
+                choices[i].text=(i==regionCursor ? "◆  " : "")+regions[i].Caption;
+            }
+        }
+
+        void TogglePicker()
+        {
+            if (choosing) { PickArea(area); return; }
+            held=0;
+            choosing=true;
+            picker.gameObject.SetActive(true);
+            page.gameObject.SetActive(false);
+            HighlightArea(targetArea);
+        }
+
+        public void Dispose()
+        {
+            if (root) UnityEngine.Object.Destroy(root.gameObject);
+            if (bookmark != null && area<regions.Count)
+            {
+                string item = visible.Count>0 && visible[index] ? visible[index].name : "";
+                try { bookmark.Value=regions[area].Id+"|"+filter+"|"+item; }
+                catch (Exception ex) { Debug.LogWarning("Silk & Scale: "+ex.Message); }
+            }
+        }
 
         RectTransform Place(string name, float x, float y, float w, float h, RectTransform parent = null)
         {
@@ -327,7 +549,7 @@ namespace RavenSheng.Silksong
             panel.localScale = Vector3.one * Mathf.Min(area.width / 1440f, area.height / 810f);
         }
 
-        public void Build(Canvas c, Font f, bool direct)
+        public void Build(Canvas c, Font f, bool direct, BepInEx.Configuration.ConfigFile config, CollectableItemReelbug focus)
         {
             canvas = c;
             font = f;
@@ -338,7 +560,8 @@ namespace RavenSheng.Silksong
                 var item = bug.GetCollectibleReelbug();
                 if (item) all.Add(item);
             }
-            int caught = all.Count(item => item.IsListedInCollection());
+            CollectRegions(config);
+            FocusCatch(focus);
             if (!ring || !corner || !top || !bottom)
             {
                 var assets = Resources.FindObjectsOfTypeAll<Sprite>();
@@ -369,29 +592,63 @@ namespace RavenSheng.Silksong
                 Label("钓鱼图鉴",0,299,300,50,30);
                 if (bottom) Picture("Flourish",bottom,0,-335,342,44);
             }
-            tabs[0] = Label("全部  "+all.Count,-370,245,170,46,22);
-            tabs[1] = Label("已钓到  "+caught,-165,245,170,46,22);
-            tabs[2] = Label("未钓到  "+(all.Count-caught),40,245,170,46,22);
-            marker = Picture("Underline",null,-370,221,112,1.5f);
+            tabs[0] = Label("",-484,245,140,46,21);
+            tabs[1] = Label("",-322,245,140,46,21);
+            tabs[2] = Label("",-160,245,140,46,21);
+            marker = Picture("Underline",null,-484,221,108,1.5f);
             marker.color = accent;
+            areaLabel = Label("",100,245,266,46,21);
+            areaLabel.color = accent;
             Picture("Divider",null,265,0,1,495).color = new Color(1,1,1,.38f);
-            Label("方向键  选择", -345,-260,160,40,18).color = muted;
-            Label("Tab  筛选", -165,-260,160,40,18).color = muted;
-            back = Label("Esc  返回",15,-260,160,40,18);
+            localLabel = Label("Home  本地  "+regions[1].Progress,-465,-262,205,40,18);
+            localLabel.color = nearby.Count>0 ? accent : muted;
+            Label("R  地区",-279,-262,135,40,18).color = muted;
+            Label("Tab  筛选",-133,-262,135,40,18).color = muted;
+            Label("方向键  选择",20,-262,150,40,18).color = muted;
+            back = Label("Esc  返回",174,-262,134,40,18);
             back.color = muted;
-
+            picker = page = Place("Regions",0,0,1440,810,panel);
+            choices = new Text[regions.Count];
+            int rows=(regions.Count+2)/3;
+            float pitch=Mathf.Min(53,420f/rows);
+            for(int i=0;i<choices.Length;i++)
+                choices[i]=Label("",-425+i%3*260,166-i/3*pitch,250,pitch-3,20);
+            Label("地区收集进度",433,188,290,54,28);
+            Label("已钓到 / 总种类",433,130,286,45,20).color=accent;
+            Label("当前水域汇总本场景内\n适合当前鱼饵的鱼种，\n未钓到的排在前面。",433,20,287,135,21).color=muted;
+            Label("方向键  选择\n回车  确认\nR  返回",433,-138,270,135,20);
+            picker.gameObject.SetActive(false);
             page = Place("Entries",0,0,1440,810,panel);
             content = page.gameObject.AddComponent<CanvasGroup>();
             cells = new Image[all.Count];
+            rims = new Outline[all.Count];
             for (int i=0; i<cells.Length; i++)
-                cells[i] = Picture("Slot "+i,null,-525+i%Columns*80,164-i/Columns*74,64,64);
+            {
+                cells[i] = Picture("Slot "+i,null,-525+i%Columns*80,164-i/Columns*74,61,61);
+                rims[i] = cells[i].gameObject.AddComponent<Outline>();
+                rims[i].effectDistance = new Vector2(1.35f,-1.35f);
+            }
             selection = Place("Selection",0,0,74,74);
+            if (!direct)
+            {
+                // The inventory border masks the pane contents outside the frame.
+                var cursorLayer = selection.gameObject.AddComponent<Canvas>();
+                cursorLayer.overrideSorting = true;
+                cursorLayer.sortingLayerName = "Inventory";
+                cursorLayer.sortingOrder = 110;
+            }
             if (corner)
             {
                 Picture("Corner",corner,-20,20,47,47,selection);
                 Picture("Corner",corner,20,-20,47,47,selection).rectTransform.localRotation = Quaternion.Euler(0,0,180);
             }
             else Picture("Focus",null,0,-32,52,2,selection);
+            foreach (var edge in selection.GetComponentsInChildren<Image>())
+            {
+                var glow = edge.gameObject.AddComponent<Shadow>();
+                glow.effectColor = new Color(.35f,.9f,1,.55f);
+                glow.effectDistance = new Vector2(1.4f,-1.4f);
+            }
             empty = Label("",-165,0,650,80,26);
             title = Label("",433,226,292,54,31);
             portrait = Picture("Specimen",null,433,132,119,119);
@@ -400,8 +657,8 @@ namespace RavenSheng.Silksong
             detail = Label("",433,-52,290,137,21,TextAnchor.UpperLeft);
             hint = Label("",433,-202,290,135,19,TextAnchor.UpperLeft);
             hint.color = muted;
-            lastMouse = Input.mousePosition;
-            Filter(0);
+            Filter(filter);
+            marker.rectTransform.anchoredPosition = new Vector2(markerX,221);
         }
 
         void SelectFilter(int n)
@@ -414,12 +671,22 @@ namespace RavenSheng.Silksong
         void Filter(int n)
         {
             SelectFilter(n);
+            if (arrowSide != 0) FocusArrow(0);
             var previous = visible.Count == 0 ? null : visible[index];
             filter = n;
+            if (targetArea==1 && area!=1) previous=null;
+            area = targetArea;
+            var group = regions[area];
+            int caught=group.Fish.Count(f=>f.IsListedInCollection());
+            tabs[0].text="全部  "+group.Fish.Count;
+            tabs[1].text="已钓到  "+caught;
+            tabs[2].text="未钓到  "+(group.Fish.Count-caught);
+            areaLabel.text="<   "+group.Caption+"   >";
             visible.Clear();
-            foreach (var item in all)
+            foreach (var item in group.Fish)
                 if (filter==0 || item.IsListedInCollection()==(filter==1)) visible.Add(item);
-            index = Math.Max(0,visible.IndexOf(previous));
+            index = Math.Max(0,savedItem!=null ? visible.FindIndex(f=>f.name==savedItem) : visible.IndexOf(previous));
+            savedItem=null;
             for (int i=0; i<cells.Length; i++)
             {
                 var cell = cells[i];
@@ -427,9 +694,12 @@ namespace RavenSheng.Silksong
                 if (!cell.enabled) continue;
                 var fish = visible[i];
                 bool known = fish.IsListedInCollection();
-                cell.sprite = known || !ring ? fish.GetCollectionIcon() : ring;
-                cell.color = known ? Color.white : fish.HintColor;
-                cell.rectTransform.sizeDelta = Vector2.one * (known ? 64 : 36);
+                cell.sprite = fish.GetCollectionIcon();
+                if (!cell.sprite) cell.sprite=ring;
+                cell.color = known ? Color.white : new Color(.095f,.115f,.15f,1);
+                rims[i].enabled = !known;
+                rims[i].effectColor = Color.Lerp(fish.HintColor,accent,.22f);
+                cell.rectTransform.localScale=Vector3.one;
             }
             Refresh();
             selection.anchoredPosition = cursor;
@@ -444,7 +714,17 @@ namespace RavenSheng.Silksong
             float blend = 1 - Mathf.Exp(-27*dt);
             marker.rectTransform.anchoredPosition = Vector2.Lerp(marker.rectTransform.anchoredPosition,new Vector2(markerX,221),blend);
             selection.anchoredPosition = Vector2.Lerp(selection.anchoredPosition,cursor,blend);
-            bool leaving = targetFilter != filter;
+            float age = Time.unscaledTime-selectedAt;
+            float wave = Mathf.Sin(Time.unscaledTime*2.1f);
+            portrait.rectTransform.anchoredPosition = new Vector2(433,132+wave*3.2f);
+            portrait.rectTransform.localScale = Vector3.one*(1+.015f*wave-.07f*Mathf.Exp(-age*17));
+            selection.localScale = Vector3.one*(1+.03f*wave+.14f*Mathf.Exp(-age*19));
+            if (visible.Count>0)
+            {
+                var focus = cells[index].rectTransform;
+                focus.localScale = Vector3.Lerp(focus.localScale,Vector3.one*(arrowSide==0 ? 1.09f : 1f),blend);
+            }
+            bool leaving = targetFilter != filter || area != targetArea;
             transition = Mathf.MoveTowards(transition,leaving ? 0 : 1,dt/(leaving ? .085f : .165f));
             if (leaving && transition == 0) Filter(targetFilter);
             content.alpha = Mathf.SmoothStep(0,1,transition);
@@ -456,8 +736,9 @@ namespace RavenSheng.Silksong
             bool any = visible.Count != 0;
             selection.gameObject.SetActive(any);
             portrait.enabled = title.enabled = status.enabled = detail.enabled = hint.enabled = any;
-            empty.text = any ? "" : (filter==2 ? "所有种类都已钓到" : "尚无记录");
+            empty.text = any ? "" : area==1 && regions[1].Fish.Count==0 ? "当前场景未识别到适用的钓点" : filter==2 ? "此范围内的鱼已全部钓到" : "尚无记录";
             if (!any) return;
+            selectedAt = Time.unscaledTime;
             cursor = cells[index].rectTransform.anchoredPosition;
             var entry = visible[index];
             bool caught = entry.IsListedInCollection();
@@ -467,6 +748,7 @@ namespace RavenSheng.Silksong
             portrait.color = caught ? Color.white : new Color(.56f,.58f,.62f,1);
             status.text = !caught ? "未钓到" : (entry.IsVisibleInCollection() ? "已提交" : "已钓到")
                 + (bag > 0 ? "    携带 "+bag+" 只" : "");
+            if (area!=1 && nearby.Contains(entry)) status.text += "    本地可钓";
             detail.text = Wrap(entry.GetCollectionDesc(true),13);
             var clue = entry.HintDescription;
             hint.text = clue.IsEmpty ? "" : Wrap(clue.ToString(),14);
@@ -497,50 +779,154 @@ namespace RavenSheng.Silksong
             if (visible.Count==0) return;
             next = (next%visible.Count+visible.Count)%visible.Count;
             if (index==next) return;
+            cells[index].rectTransform.localScale=Vector3.one;
             index = next;
             Refresh();
             UIManager.instance.uiAudioPlayer.PlaySelect();
         }
-        public bool Tick(HeroActions actions)
+        int arrowSide;
+
+        // Like the inventory, focus the side arrow without changing the selected item.
+        void FocusArrow(int side)
         {
-            if ((Keyboard.current != null && Keyboard.current.tabKey.wasPressedThisFrame) ||
-                actions.MenuExtra.WasPressed || actions.MenuSubmit.WasPressed || Input.mouseScrollDelta.y<0)
-                SelectFilter(targetFilter+1);
-            else if (Input.mouseScrollDelta.y>0) SelectFilter(targetFilter-1);
+            arrowSide = side;
+            selection.gameObject.SetActive(side != 0 || visible.Count != 0);
+            if (side != 0) cursor = new Vector2(side * 646, 8);
+            else if (visible.Count != 0) cursor = cells[index].rectTransform.anchoredPosition;
+            if (selection.childCount == 2)
+            {
+                var offset = side == 0 ? new Vector2(-20,20) : new Vector2(-10,46);
+                var size = Vector2.one * (side == 0 ? 47 : 68);
+                ((RectTransform)selection.GetChild(0)).sizeDelta = size;
+                ((RectTransform)selection.GetChild(1)).sizeDelta = size;
+                ((RectTransform)selection.GetChild(0)).anchoredPosition = offset;
+                ((RectTransform)selection.GetChild(1)).anchoredPosition = -offset;
+            }
+            selectedAt = Time.unscaledTime;
+            UIManager.instance.uiAudioPlayer.PlaySelect();
+        }
+
+        static void SwitchPane(PlayMakerFSM inventory, int side)
+        {
+            inventory.SendEvent(side < 0 ? "MOVE PANE L" : "MOVE PANE R");
+        }
+
+
+        bool AtRowEdge(int direction)
+        {
+            if (direction == -1) return index % Columns == 0;
+            return direction == 1 && ((index + 1) % Columns == 0 || index + 1 >= visible.Count);
+        }
+
+        public bool Tick(HeroActions actions, PlayMakerFSM inventory = null)
+        {
             var keys = Keyboard.current;
+            bool click = Input.GetMouseButtonDown(0);
+            // The game can recenter a hidden cursor over slot 28 on keyboard input.
+            Vector2 point=Vector2.zero;
+            click = click && RectTransformUtility.ScreenPointToLocalPointInRectangle(
+                panel, Input.mousePosition, canvas.worldCamera, out point);
+            if (click && back.rectTransform.rect.Contains((point-back.rectTransform.anchoredPosition)*2)) return true;
+            if (inventory && !choosing)
+            {
+                bool left = actions.Left.WasPressed || actions.RsLeft.WasPressed ||
+                    (keys != null && keys.leftArrowKey.wasPressedThisFrame);
+                bool right = actions.Right.WasPressed || actions.RsRight.WasPressed ||
+                    (keys != null && keys.rightArrowKey.wasPressedThisFrame);
+                int side = left ? -1 : right ? 1 : 0;
+                bool onArrow = click && Mathf.Abs(Mathf.Abs(point.x)-646)<42 && Mathf.Abs(point.y-8)<78;
+                if (onArrow) side = point.x < 0 ? -1 : 1;
+                if (arrowSide != 0)
+                {
+                    if (side == arrowSide || Platform.Current.GetMenuAction(actions,false,false) == Platform.MenuActions.Submit)
+                    {
+                        SwitchPane(inventory,arrowSide);
+                        return false;
+                    }
+                    if (side == -arrowSide)
+                    {
+                        FocusArrow(0);
+                        held = side;
+                        repeatAt = Time.unscaledTime + .34f;
+                        return false;
+                    }
+                    bool changeFilter = click || Input.mouseScrollDelta.y != 0 || actions.MenuExtra.WasPressed ||
+                        (keys != null && (keys.tabKey.wasPressedThisFrame || keys.rKey.wasPressedThisFrame ||
+                         keys.homeKey.wasPressedThisFrame || keys.pageUpKey.wasPressedThisFrame || keys.pageDownKey.wasPressedThisFrame));
+                    if (!changeFilter) return false;
+                    FocusArrow(0);
+                }
+                if (onArrow || (side != 0 && AtRowEdge(side)))
+                {
+                    FocusArrow(side);
+                    return false;
+                }
+            }
+
+            bool bottom=click && Mathf.Abs(point.y+262)<21;
+            bool topRow=click && Mathf.Abs(point.y-245)<24;
+            if ((keys!=null && keys.homeKey.wasPressedThisFrame) || (bottom && point.x < -363))
+            {
+                PickArea(targetArea==1 ? 0 : 1);
+                return false;
+            }
+            if ((keys!=null && keys.rKey.wasPressedThisFrame) || actions.MenuExtra.WasPressed ||
+                (bottom && Mathf.Abs(point.x+279)<68) || (topRow && Mathf.Abs(point.x-100)<102))
+            {
+                TogglePicker();
+                return false;
+            }
+            if ((keys!=null && keys.pageUpKey.wasPressedThisFrame) || (topRow && Mathf.Abs(point.x+21)<19))
+                PickArea(targetArea-1);
+            else if ((keys!=null && keys.pageDownKey.wasPressedThisFrame) || (topRow && Mathf.Abs(point.x-221)<19))
+                PickArea(targetArea+1);
+
+            int stride=choosing ? 3 : Columns;
             int dir = actions.Left.IsPressed || (keys != null && keys.leftArrowKey.isPressed) ? -1 :
                       actions.Right.IsPressed || (keys != null && keys.rightArrowKey.isPressed) ? 1 :
-                      actions.Up.IsPressed || (keys != null && keys.upArrowKey.isPressed) ? -Columns :
-                      actions.Down.IsPressed || (keys != null && keys.downArrowKey.isPressed) ? Columns : 0;
+                      actions.Up.IsPressed || (keys != null && keys.upArrowKey.isPressed) ? -stride :
+                      actions.Down.IsPressed || (keys != null && keys.downArrowKey.isPressed) ? stride : 0;
             if (dir!=0 && (dir!=held || Time.unscaledTime>=repeatAt))
             {
-                int next = index+dir;
-                if (Math.Abs(dir)==Columns && visible.Count>0)
+                if (choosing) HighlightArea(regionCursor+dir);
+                else if (!inventory || !AtRowEdge(dir))
                 {
-                    if (next < 0) next = index + ((visible.Count-1-index)/Columns)*Columns;
-                    if (next >= visible.Count) next = index%Columns;
+                    int next = index+dir;
+                    if (Math.Abs(dir)==Columns && visible.Count>0)
+                    {
+                        if (next < 0) next = index + ((visible.Count-1-index)/Columns)*Columns;
+                        if (next >= visible.Count) next = index%Columns;
+                    }
+                    Move(next);
                 }
-                Move(next);
                 repeatAt = Time.unscaledTime + (dir==held ? .115f : .34f);
             }
             held = dir;
-            bool click = Input.GetMouseButtonDown(0);
-            if (click || lastMouse!=Input.mousePosition)
+            if (choosing)
             {
-                lastMouse = Input.mousePosition;
-                Vector2 point;
-                if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(panel,lastMouse,canvas.worldCamera,out point))
-                    return false;
-                if (click && back.rectTransform.rect.Contains((point-back.rectTransform.anchoredPosition)*2)) return true;
-                if (click && Mathf.Abs(point.y-245)<24)
-                    for (int i=0; i<3; i++)
-                        if (Mathf.Abs(point.x-tabs[i].rectTransform.anchoredPosition.x)<86) SelectFilter(i);
+                if (click)
+                    for(int i=0;i<choices.Length;i++)
+                        if(choices[i].rectTransform.rect.Contains((point-choices[i].rectTransform.anchoredPosition)*2))
+                        {
+                            if (regionCursor!=i) HighlightArea(i);
+                            PickArea(i);
+                            break;
+                        }
+                if (actions.MenuSubmit.WasPressed || (keys!=null && keys.enterKey.wasPressedThisFrame)) PickArea(regionCursor);
+                return false;
+            }
+            if ((keys!=null && keys.tabKey.wasPressedThisFrame) || actions.MenuSubmit.WasPressed ||
+                Input.mouseScrollDelta.y<0 || (bottom && Mathf.Abs(point.x+133)<68)) SelectFilter(targetFilter+1);
+            else if (Input.mouseScrollDelta.y>0) SelectFilter(targetFilter-1);
+            if (topRow)
+                for (int i=0; i<3; i++)
+                    if (Mathf.Abs(point.x-tabs[i].rectTransform.anchoredPosition.x)<74) SelectFilter(i);
+            if (click)
                 for (int i=0; i<visible.Count; i++)
                 {
                     var delta = point-cells[i].rectTransform.anchoredPosition;
                     if (Mathf.Abs(delta.x)<40 && Mathf.Abs(delta.y)<37) Move(i);
                 }
-            }
             return false;
         }
     }
