@@ -1,0 +1,12 @@
+/dist/
+/bin/
+/obj/
+*.dll
+*.pdb
+*.zip
+*.log
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
